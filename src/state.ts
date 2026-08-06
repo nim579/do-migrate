@@ -2,6 +2,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { DB } from './db.js';
+import { parseOrder, type ParsedOrder } from './order.js';
 
 export type VersionRecord = {
 	name: string;
@@ -72,9 +73,17 @@ export class Migration {
 }
 
 export class State {
-	private order: string[];
-	table: Migration[];
-	migrations: Migration[];
+	private parsed: ParsedOrder = { baseline: [], features: [], shrink: [], hasBaseline: false };
+	table: Migration[] = [];
+	/** Baseline-zone migrations (before @baseline). */
+	baselineMigrations: Migration[] = [];
+	/** Feature-zone migrations (after @baseline, or all when marker absent). */
+	featureMigrations: Migration[] = [];
+	/** Active migrations in order: baseline + features. */
+	migrations: Migration[] = [];
+	/** Names under @shrink. */
+	shrinkNames: string[] = [];
+	hasBaseline = false;
 	isReady: Promise<boolean>;
 
 	get tableByName() {
@@ -83,8 +92,16 @@ export class State {
 			return mem;
 		}, {} as Record<string, Migration>);
 	}
+
 	get migrationsByName() {
 		return this.migrations.reduce((mem, migration) => {
+			mem[migration.name] = migration;
+			return mem;
+		}, {} as Record<string, Migration>);
+	}
+
+	get baselineByName() {
+		return this.baselineMigrations.reduce((mem, migration) => {
 			mem[migration.name] = migration;
 			return mem;
 		}, {} as Record<string, Migration>);
@@ -93,6 +110,22 @@ export class State {
 	get tableName() {
 		const { schema, table } = this.config;
 		return `"${schema}"."${table}"`;
+	}
+
+	get migrationsPath() {
+		return this.config.path;
+	}
+
+	get orderFileName() {
+		return this.config.order_file;
+	}
+
+	get schemaName() {
+		return this.config.schema;
+	}
+
+	get syncTableName() {
+		return this.config.table;
 	}
 
 	constructor(private db: DB, private config: StateConfig) {
@@ -125,28 +158,31 @@ export class State {
 		const result = await this.db.r<VersionRecord>(/*sql*/`SELECT * FROM ${this.tableName} ORDER BY exec_date`);
 
 		this.table = result.map(item => {
-			return new Migration(item.name, item.do_sql, item.undo_sql, item.do_hash, item.undo_hash);
+			return new Migration(item.name, item.do_sql, item.undo_sql || '', item.do_hash, item.undo_hash);
 		});
 	}
 
 	private async initOrder() {
 		const file = await this._loadFile(this.config.order_file);
-		this.order = file.split('\n').filter(row => !!row);
+		this.parsed = parseOrder(file);
+		this.shrinkNames = [...this.parsed.shrink];
+		this.hasBaseline = this.parsed.hasBaseline;
 	}
 
 	private async initMigrations() {
+		const names = [...this.parsed.baseline, ...this.parsed.features];
 		const migrations: Record<string, Migration> = {};
 
-		await Promise.all(this.order.map(async name => {
-			const doSql   = await this._loadFile(`${name}.do.sql`);
+		await Promise.all(names.map(async name => {
+			const doSql = await this._loadFile(`${name}.do.sql`);
 			const undoSql = await this._loadFile(`${name}.undo.sql`);
 
 			migrations[name] = new Migration(name, doSql, undoSql);
 		}));
 
-		this.migrations = this.order.map(name => {
-			return migrations[name];
-		});
+		this.baselineMigrations = this.parsed.baseline.map(name => migrations[name]);
+		this.featureMigrations = this.parsed.features.map(name => migrations[name]);
+		this.migrations = [...this.baselineMigrations, ...this.featureMigrations];
 	}
 
 	private _loadFile(fileName: string) {

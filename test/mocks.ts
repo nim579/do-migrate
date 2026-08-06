@@ -40,10 +40,35 @@ export class MockedDB extends DB {
 		const db = this as InstanceType<this['DBTransaction']>;
 		return runner(db);
 	}
+
+	async end() { }
 }
 
 export class MockedState extends State {
 	async init() {
+		this.table = [];
+		this.migrations = [];
+		this.baselineMigrations = [];
+		this.featureMigrations = [];
+		this.shrinkNames = [];
+		this.hasBaseline = false;
 		return true;
+	}
+
+	/** Helper for tests: set feature-only order (no @baseline). */
+	setFeatures(migrations: State['migrations']) {
+		this.featureMigrations = migrations;
+		this.baselineMigrations = [];
+		this.migrations = [...migrations];
+		this.hasBaseline = false;
+	}
+
+	/** Helper for tests: set baseline + features. */
+	setOrder(baseline: State['migrations'], features: State['migrations'], shrink: string[] = []) {
+		this.baselineMigrations = baseline;
+		this.featureMigrations = features;
+		this.migrations = [...baseline, ...features];
+		this.shrinkNames = shrink;
+		this.hasBaseline = true;
 	}
 }

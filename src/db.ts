@@ -4,8 +4,8 @@ export type DBConfig = pg.PoolConfig;
 export interface DBTransactionQuery<Result, D extends DB> { (db: D): Promise<Result> }
 
 export class DB {
-	protected _pool: pg.Pool;
-	protected _conn: pg.PoolClient;
+	protected _pool?: pg.Pool;
+	protected _conn?: pg.PoolClient;
 
 	DBTransaction = DBTransaction;
 
@@ -15,8 +15,12 @@ export class DB {
 		this.initialize(config, name);
 	}
 
-	protected get pool() {
-		return this._conn || this._pool;
+	protected get pool(): pg.Pool | pg.PoolClient {
+		const pool = this._conn || this._pool;
+		if (!pool) {
+			throw new Error('Database is not initialized');
+		}
+		return pool;
 	}
 
 	protected get defaults(): DBConfig {
@@ -38,6 +42,12 @@ export class DB {
 				application_name,
 				...config
 			});
+		}
+	}
+
+	async end() {
+		if (this._pool) {
+			await this._pool.end();
 		}
 	}
 
@@ -69,6 +79,10 @@ export class DB {
 	async transaction<Result>(
 		runner: DBTransactionQuery<Result, InstanceType<this['DBTransaction']>>,
 	) {
+		if (!this._pool) {
+			throw new Error('Transactions require a connection pool');
+		}
+
 		const client = await this._pool.connect();
 
 		try {
@@ -79,13 +93,16 @@ export class DB {
 			const result = await runner(transaction);
 
 			await client.query('COMMIT');
-			client.release();
-
 			return result;
 		} catch (error) {
-			await client.query('ROLLBACK');
-			client.release();
+			try {
+				await client.query('ROLLBACK');
+			} catch {
+				// ignore rollback errors
+			}
 			throw error;
+		} finally {
+			client.release();
 		}
 	}
 }
@@ -105,11 +122,10 @@ export function sql(queryParts: TemplateStringsArray, ...vars: any[]) {
 	for (let index = 0; index < queryParts.length; index++) {
 		query += queryParts[index];
 		if (index < vars.length) {
-			const num = values.push(values);
+			const num = values.push(vars[index]);
 			query += '$' + num;
 		}
 	}
 
 	return { query, values };
 }
-

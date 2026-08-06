@@ -10,6 +10,7 @@
   "scripts": {
     "test": "mocha",
     "build": "tsc",
+    "lint": "eslint .",
     "prepublishOnly": "npm run build",
     "start": "node bin/do-migrate"
   },
@@ -20,23 +21,23 @@
   "author": "Nick Iv (nim579)",
   "license": "MIT",
   "dependencies": {
-    "@commander-js/extra-typings": "^11.1.0",
-    "commander": "^11.1.0",
-    "dotenv": "^16.4.1",
-    "lodash": "^4.17.21",
-    "pg": "^8.11.3"
+    "@commander-js/extra-typings": "^14.0.0",
+    "commander": "^14.0.3",
+    "dotenv": "^17.4.2",
+    "pg": "^8.22.0"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "devDependencies": {
     "@istanbuljs/nyc-config-typescript": "^1.0.2",
-    "@types/lodash": "^4.14.202",
-    "@types/mocha": "^10.0.6",
-    "@types/node": "^20.11.10",
-    "@types/pg": "^8.11.0",
-    "@typescript-eslint/eslint-plugin": "^6.20.0",
-    "@typescript-eslint/parser": "^6.20.0",
-    "eslint": "^8.56.0",
-    "mocha": "^10.2.0",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^24.13.3",
+    "@types/pg": "^8.20.4",
+    "eslint": "^9.39.5",
+    "mocha": "^11.8.0",
     "ts-node": "^10.9.2",
-    "typescript": "^5.3.3"
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.66.0"
   }
 }

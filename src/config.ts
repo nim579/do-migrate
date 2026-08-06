@@ -7,12 +7,12 @@ import { StateConfig } from './state.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 if (process.env.NODE_ENV) {
-	dotenv.config({ path: `.env.${process.env.NODE_ENV}.local` });
-	dotenv.config({ path: `.env.${process.env.NODE_ENV}` });
+	dotenv.config({ path: `.env.${process.env.NODE_ENV}.local`, quiet: true });
+	dotenv.config({ path: `.env.${process.env.NODE_ENV}`, quiet: true });
 }
 
-dotenv.config({ path: '.env.local' });
-dotenv.config({ path: '.env' });
+dotenv.config({ path: '.env.local', quiet: true });
+dotenv.config({ path: '.env', quiet: true });
 
 export function get<T = string | number | boolean | null>(name: string, def?: null): T
 export function get<T = string | number | boolean | null>(name: string, def: T): T
@@ -26,12 +26,19 @@ export function get<T = string | number | boolean | null>(name: string, def: T):
 	if (value && typeof value === 'string') {
 		try {
 			return JSON.parse(value);
-		} catch (e) {
+		} catch {
 			return value as T;
 		}
 	} else {
 		return value as T;
 	}
+}
+
+/** Prefer canonical env name; fall back to historical typo MITRATOR_*. */
+function getPathEnv(canonical: string, legacy: string, def: string) {
+	if (process.env[canonical] != null) return get<string>(canonical, def);
+	if (process.env[legacy] != null) return get<string>(legacy, def);
+	return def;
 }
 
 export const db: DBConfig = {
@@ -49,8 +56,8 @@ export const db: DBConfig = {
 };
 
 export const migrations: StateConfig = {
-	path: get('MITRATOR_FILES_PATH', path.resolve(__dirname, '../migrations')),
-	order_file: get('MITRATOR_ORDER_FILE', 'order'),
+	path: getPathEnv('MIGRATOR_FILES_PATH', 'MITRATOR_FILES_PATH', path.resolve(__dirname, '../migrations')),
+	order_file: getPathEnv('MIGRATOR_ORDER_FILE', 'MITRATOR_ORDER_FILE', 'order'),
 	schema: get('MIGRATOR_DB_SCHEMA_NAME', 'public'),
 	table: get('MIGRATOR_TABLE_NAME', 'schema_versions'),
 };

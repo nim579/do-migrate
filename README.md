@@ -4,85 +4,129 @@ PostgreSQL migration tool on Node.js.
 
 ## Overview
 
-This SQL migration tool is designed to facilitate seamless database schema evolution. It operates based on a directory containing migration scripts and a defined order of execution. Here’s an overview of its core principles:
+This SQL migration tool is designed to facilitate seamless database schema evolution. It operates based on a directory containing migration scripts and a defined order of execution.
 
 ## Migration Directory Structure
 
-1. *Migration Files*: The tool relies on a structured folder containing SQL migration files. Each migration consists of two files: `{name}.do.sql` for applying the migration and `{name}.undo.sql` for reverting it.
-2. *Order File*: Within the migration folder, an `order` file explicitly lists the names of the migrations in the sequence they should be applied. This ensures controlled and predictable migration execution.
+1. *Migration Files*: Each migration consists of two files: `{name}.do.sql` for applying the migration and `{name}.undo.sql` for reverting it.
+2. *Order File*: An `order` file lists migration names in the sequence they should be applied. It also supports `@baseline` and `@shrink` directives.
 
 ## Migration Execution Logic
 
-1. *Applying New Migrations*: When a new migration is added to the directory and listed in the `order` file, the tool automatically executes the corresponding `.do.sql` file to apply the migration.
-2. *Reverting Migrations*: If a migration is removed from the order file, the tool finds the associated .undo.sql file and executes it to revert the migration.
-3. *Modifying Migrations*: Should a migration be altered, the tool first reverts the previous version of the migration using the .undo.sql file and then applies the new version with the `.do.sql` file.
-4. *Handling Mid-List Changes*: Any changes (addition, deletion, modification) not at the end of the order list trigger the tool to revert migrations in reverse order up to the point of the earliest change. Subsequently, it applies all new or modified migrations in the correct sequence.
+1. *Applying New Migrations*: When a new migration is added to the directory and listed in the `order` file, the tool executes the corresponding `.do.sql` file.
+2. *Reverting Migrations*: If a migration is removed from the order file (in the feature zone), the tool executes the stored `.undo.sql` and deletes the history row.
+3. *Modifying Migrations*: If a feature-zone migration is altered, the tool reverts from the end of the list to the change point, then reapplies.
+4. *Baseline zone*: Names listed **before** `@baseline` are matched by name only (hash changes do not trigger undo/redo).
+5. *Shrink*: Names listed under `@shrink` are deleted from `schema_versions` **without** running undo. Clear the `@shrink` section after a successful `--exec`.
 
 ### SQL Migration History Table
-
-Crucially, the tool maintains a table within the database that records the history of applied migrations along with their corresponding undo scripts. This facilitates efficient tracking of changes and enables precise rollback capabilities, ensuring the database schema can be accurately reverted to any previous state as defined by the migration history.
 
 Columns:
 
 * name
-* do_sql — executed migration
-* undo_sql — undo migration SQL commands
-* do_hash — executed migration hash (SHA-256)
-* undo_hash — undo migration hash (SHA-256)
-* exec_date — executed date
+* do_sql — executed migration
+* undo_sql — undo migration SQL
+* do_hash — SHA-256 of do SQL
+* undo_hash — SHA-256 of undo SQL
+* exec_date — execution date
 
 ### Possible actions
 
-* executed — Already executed migration
-* removed — Migration removed (executed "undo migration")
-* changed — Migration changed (executed "undo migration" and "do migration")
-* added — Migration added (executed "do migration")
-* inited — special status on initial migrations
-* shrink — special status for shrink migrations
+* `skip` — already applied
+* `shrink` — remove history row without undo (`@shrink`)
+* `remove` — run undo and delete history row
+* `add` — run do and insert history row
+* `adopt` — insert history row without running do (new baseline on a non-empty DB)
+* `change` — reserved (inspect emits remove+add instead)
 
 ### Ordering and file structure
 
 Example `order` file:
 
 ```txt
-migration1
-migration2
-migration3
+init_2026_03_06_120000
+@baseline
+feature_1
+feature_2
+
+@shrink
+init
+feature_old_1
+feature_old_2
 ```
 
-Example migrations dir list:
+Example migrations dir:
 
 ```txt
-migration1.do.sql
-migration1.undo.sql
-migration2.do.sql
-migration2.undo.sql
-migration3.do.sql
-migration3.undo.sql
+init_2026_03_06_120000.do.sql
+init_2026_03_06_120000.undo.sql
+feature_1.do.sql
+feature_1.undo.sql
+feature_2.do.sql
+feature_2.undo.sql
 order
 ```
 
+### Baseline workflow
+
+When the migration list grows too large, squash history into a new init snapshot:
+
+```bash
+npx do-migrate baseline
+npx do-migrate --exec
+# then remove the @shrink section from order (optional cleanup)
+```
+
+Or in one step:
+
+```bash
+npx do-migrate baseline --exec
+```
+
+This will:
+
+1. Dump the live schema with `pg_dump` (requires PostgreSQL client tools)
+2. Create `init_{timestamp}.do.sql` / `.undo.sql`
+3. Rewrite `order` to `init_{timestamp}` + `@baseline` and move previous migrations into `@shrink`
+4. With `--exec`: shrink old history rows and **adopt** the new init (no do on a live DB)
+
+Fresh databases with the new order will **add** (execute) the baseline dump, then apply later features.
+
+To undo a feature migration, remove it from the list **after** `@baseline` and do **not** put it in `@shrink`.
+
+To drop a migration from history without undo (folded into baseline), list it under `@shrink`.
+
 ## Install
 
-Clone repo and run `npm install do-migrate` or use Docker.
+```bash
+npm install do-migrate
+```
+
+Or use Docker. The `baseline` command needs `pg_dump` available.
 
 ## CLI usage
 
 View action plan:
 
-``` bash
+```bash
 npx do-migrate [options]
 ```
 
 Execute:
 
-``` bash
+```bash
 npx do-migrate --exec [options]
+```
+
+Create baseline snapshot:
+
+```bash
+npx do-migrate baseline [--name <name>] [--exec] [options]
 ```
 
 Options:
 
-* **--exec** — Execute migration. You must use this flag for run migrations
+* **--exec** — Execute planned actions
 * **--host \<host\>** — Database hostname (default: "localhost", env: MIGRATOR_DB_HOST)
 * **--port \<port\>** — Database port (default: 5432, env: MIGRATOR_DB_PORT)
 * **--user \<username\>** — Database user (env: MIGRATOR_DB_USER)
@@ -90,121 +134,66 @@ Options:
 * **--database \<name\>** — Database name (env: MIGRATOR_DB_DATABASE)
 * **--schema-table \<name\>** — Migrator sync table name (default: "schema_versions", env: MIGRATOR_TABLE_NAME)
 * **--schema-name \<name\>** — Database schema name (default: "public", env: MIGRATOR_DB_SCHEMA_NAME)
-* **--path \<path\>** — Path to migrations files dir (env: MITRATOR_FILES_PATH)
+* **--path \<path\>** — Path to migrations dir (env: MIGRATOR_FILES_PATH)
+* **-V**, **--verbose** — Show skipped migrations in output
 * **-v**, **--version** — Output the current version
-* **-h**, **--help** — Display help for command
+* **-h**, **--help** — Display help
 
 Env variables:
 
-* `MIGRATOR_DB_HOST` — Database host (default: localhost)
-* `MIGRATOR_DB_PORT` — Database port (default: 5432)
-* `MIGRATOR_DB_USER` — Database user (default: postgres)
-* `MIGRATOR_DB_PASSWORD` Database password (default empty)
-* `MIGRATOR_DB_DATABASE` — Database name (default: postgres)
-* `MIGRATOR_DB_SCHEMA_NAME` — Database schema name (default: public)
-* `MIGRATOR_DB_SSL` — SSL enable flag (user true/false, default: false)
-* `MIGRATOR_DB_SSL_CHECK` — SSL check authorization flag (user true/false, default: false)
-* `MIGRATOR_DB_SSL_CA` — SSL CA (pem string)
-* `MITRATOR_FILES_PATH` — Path to migration dir (default: ./migrations)
-* `MITRATOR_ORDER_FILE` — Order file name (default: order)
-* `MIGRATOR_TABLE_NAME` — Sync table name (default: schema_versions)
+* `MIGRATOR_DB_HOST` — Database host (default: localhost)
+* `MIGRATOR_DB_PORT` — Database port (default: 5432)
+* `MIGRATOR_DB_USER` — Database user (default: postgres)
+* `MIGRATOR_DB_PASSWORD` — Database password (default empty)
+* `MIGRATOR_DB_DATABASE` — Database name (default: postgres)
+* `MIGRATOR_DB_SCHEMA_NAME` — Database schema name (default: public)
+* `MIGRATOR_DB_SSL` — SSL enable flag (`true`/`false`, default: false)
+* `MIGRATOR_DB_SSL_CHECK` — SSL rejectUnauthorized (`true`/`false`, default: false)
+* `MIGRATOR_DB_SSL_CA` — SSL CA (pem string)
+* `MIGRATOR_FILES_PATH` — Path to migration dir (default: ./migrations). Legacy alias: `MITRATOR_FILES_PATH`
+* `MIGRATOR_ORDER_FILE` — Order file name (default: order). Legacy alias: `MITRATOR_ORDER_FILE`
+* `MIGRATOR_TABLE_NAME` — Sync table name (default: schema_versions)
 
 ## API usage
 
-``` ts
+```ts
 import Migrator, { Config } from 'do-migrate';
-
-const config: Config = {
-  db: {
-    host: get('MIGRATOR_DB_HOST', 'localhost'),
-    port: get('MIGRATOR_DB_PORT', 5432),
-    user: get('MIGRATOR_DB_USER', 'postgres'),
-    ...
-  },
-  migrations: {
-    path: path.resolve(__dirname, './migrations'),
-    ...
-  }
-};
 
 const migrator = new Migrator(config);
 
-// actions list without execution
-console.log(
-  await migrator.inspect();
-); 
-
-// execute migrations
+await migrator.inspect();
 await migrator.migrate((action) => console.log(action));
-```
-
-Types:
-
-```ts
-type Config = {
-  db?: {
-    host?: string;
-    port?: number;
-    user?: string;
-    password?: string;
-    database?: string;
-    ... // pg.PoolConfig
-  };
-  migrations?: {
-    path?: string;
-    order_file?: string;
-    schema?: string;
-    table?: string;
-  };
-};
-
-enum Action {
-  Skip = 'skip',
-  Shrink = 'shrink',
-  Remove = 'remove',
-  Change = 'change',
-  Add = 'add',
-}
-
-interface Migrator {
-  constructor(config: Config): void
-  inspect(): Promise<{ name: string;  action: Action; }[]>
-  migrate(
-    notify?: (action: { name: string; action: Action, success: boolean }) => void,
-    userActions?: { name: string; action: Action }[]
-  ): Promise<void>
-}
+await migrator.baseline(); // rewrite files; then migrate() to apply
+await migrator.close();
 ```
 
 ## Docker
 
 Inspect:
 
-``` sh
-docker run --name migrator -e MIGRATOR_DB_HOST=localhost -e ... --volume ./migrations:/migrator/migrations nim579/do-migrate
+```sh
+docker run --rm -e MIGRATOR_DB_HOST=... -v ./migrations:/migrator/migrations nim579/do-migrate
 ```
 
 Execute:
 
-``` sh
-docker run --name migrator -e MIGRATOR_DB_HOST=localhost -e ... --volume ./migrations:/migrator/migrations nim579/do-migrate --exec
+```sh
+docker run --rm -e MIGRATOR_DB_HOST=... -v ./migrations:/migrator/migrations nim579/do-migrate --exec
 ```
 
 Docker Compose:
 
-``` yaml
-version: "2"
+```yaml
 services:
   migrator:
     image: nim579/do-migrate:2
-    command:
-       - "--exec"
+    command: ["--exec"]
     environment:
       - MIGRATOR_DB_HOST
       - MIGRATOR_DB_PORT
       - MIGRATOR_DB_USER
       - MIGRATOR_DB_PASSWORD
       - MIGRATOR_DB_DATABASE
-    volume:
+    volumes:
       - ./migrations:/migrator/migrations
 ```

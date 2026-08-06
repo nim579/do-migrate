@@ -7,7 +7,11 @@ export enum Action {
 	Remove = 'remove',
 	Change = 'change',
 	Add = 'add',
+	/** Insert history row without executing do.sql (baseline on non-empty DB). */
+	Adopt = 'adopt',
 }
+
+export type PlanItem = { name: string; action: Action };
 
 function sleep(time = 1) {
 	return new Promise(resolve => setTimeout(resolve, time));
@@ -22,99 +26,143 @@ export class Process {
 		this.state = state;
 	}
 
-	async inspect() {
+	async inspect(): Promise<PlanItem[]> {
 		await this.state.isReady;
 
-		const table = this.state.table.map(item => item.name);
-		const migrations = this.state.migrations.map(item => item.name);
+		const history = this.state.table.map(item => item.name);
+		const shrinkSet = new Set(this.state.shrinkNames);
+		const baselineNames = this.state.baselineMigrations.map(m => m.name);
+		const featureNames = this.state.featureMigrations.map(m => m.name);
 
-		const state: { name: string; action: Action }[] = [];
+		const plan: PlanItem[] = [];
 
-		if (migrations.length === 0) {
-			table.forEach(name => {
-				state.push({ name, action: Action.Remove });
-			});
+		// 1) Explicit @shrink — drop history without undo
+		for (const name of this.state.shrinkNames) {
+			if (history.includes(name)) {
+				plan.push({ name, action: Action.Shrink });
+			}
 		}
 
-		const shrinkIndex = table.indexOf(migrations[0]);
+		const remainingHistory = history.filter(name => !shrinkSet.has(name));
+		const hadHistory = history.length > 0;
+		const willShrink = this.state.shrinkNames.some(name => history.includes(name));
 
-		if (shrinkIndex >= 0)
-			table.splice(0, shrinkIndex).forEach(name => {
-				state.push({ name, action: Action.Shrink });
-			});
+		// 2) Baseline zone — match by name only (no hash).
+		// New names: adopt when replacing history via @shrink on a live DB; otherwise add (execute).
+		for (const name of baselineNames) {
+			if (remainingHistory.includes(name)) {
+				plan.push({ name, action: Action.Skip });
+			} else {
+				plan.push({
+					name,
+					action: hadHistory && willShrink ? Action.Adopt : Action.Add,
+				});
+			}
+		}
 
-		const skipActions: typeof state = [];
-		const removeActions: typeof state = [];
-		const addActions: typeof state = [];
+		// History still present after shrinks, excluding current baseline names → feature-zone diff
+		const featureHistory = remainingHistory.filter(name => !baselineNames.includes(name));
+
+		// 3) Feature zone — classic ordered diff with hash check
+		const skipActions: PlanItem[] = [];
+		const removeActions: PlanItem[] = [];
+		const addActions: PlanItem[] = [];
 		let diffIndex = 0;
 
-		while (diffIndex < table.length && diffIndex < migrations.length) {
-			if (table[diffIndex] === migrations[diffIndex] &&
-				this.state.tableByName[table[diffIndex]]?.hash.do === this.state.migrationsByName[migrations[diffIndex]]?.hash.do) {
-				skipActions.push({ name: table[diffIndex], action: Action.Skip });
+		while (diffIndex < featureHistory.length && diffIndex < featureNames.length) {
+			const histName = featureHistory[diffIndex];
+			const orderName = featureNames[diffIndex];
+			const sameName = histName === orderName;
+			const sameHash = this.state.tableByName[histName]?.hash.do ===
+				this.state.migrationsByName[orderName]?.hash.do;
+
+			if (sameName && sameHash) {
+				skipActions.push({ name: histName, action: Action.Skip });
 				diffIndex++;
 			} else {
 				break;
 			}
 		}
 
-		for (let i = diffIndex; i < table.length; i++) {
-			removeActions.unshift({ name: table[i], action: Action.Remove });
+		for (let i = diffIndex; i < featureHistory.length; i++) {
+			removeActions.unshift({ name: featureHistory[i], action: Action.Remove });
 		}
 
-		for (let i = diffIndex; i < migrations.length; i++) {
-			addActions.push({ name: migrations[i], action: Action.Add });
+		for (let i = diffIndex; i < featureNames.length; i++) {
+			addActions.push({ name: featureNames[i], action: Action.Add });
 		}
 
-		return [...state, ...skipActions, ...removeActions, ...addActions];
+		return [...plan, ...skipActions, ...removeActions, ...addActions];
 	}
 
 	async migrate(
-		notify?: (action: { name: string; action: Action, success: boolean }) => void,
-		userActions?: { name: string; action: Action }[]
+		notify?: (action: { name: string; action: Action; success: boolean; durationMs: number }) => void,
+		userActions?: PlanItem[]
 	) {
 		const actions = userActions || await this.inspect();
 
 		await this.db.transaction(async db => {
 			for (const item of actions) {
-				await sleep(100); // Skip some time for exec date gap
+				await sleep(100);
+				const started = Date.now();
 
 				try {
 					switch (item.action) {
+					case Action.Shrink:
+						await this.shrink(item.name, db);
+						break;
 					case Action.Remove:
 						await this.remove(item.name, db);
 						break;
 					case Action.Add:
-						await this.add(item.name, db);
+						await this.add(item.name, db, false);
+						break;
+					case Action.Adopt:
+						await this.add(item.name, db, true);
 						break;
 					case Action.Change:
 						await this.change(item.name, db);
 						break;
+					case Action.Skip:
+						break;
 					}
 
-					if (notify) notify({ ...item, success: true });
+					if (notify) {
+						notify({ ...item, success: true, durationMs: Date.now() - started });
+					}
 				} catch (error) {
-					if (notify) notify({ ...item, success: false });
+					if (notify) {
+						notify({ ...item, success: false, durationMs: Date.now() - started });
+					}
 					throw error;
 				}
 			}
 		});
 	}
 
+	private async shrink(name: string, db = this.db) {
+		await db.q(`DELETE FROM ${this.state.tableName} WHERE name = $1`, [name]);
+	}
+
 	private async remove(name: string, db = this.db) {
 		const current = this.state.tableByName[name];
 
-		if (current)
+		if (current?.sql.undo)
 			await db.q(current.sql.undo);
 
 		await db.q(`DELETE FROM ${this.state.tableName} WHERE name = $1`, [name]);
 	}
 
-	private async add(name: string, db = this.db) {
+	private async add(name: string, db = this.db, adopt = false) {
 		const migration = this.state.migrationsByName[name];
 
-		if (migration)
+		if (!migration) {
+			throw new Error(`Migration "${name}" not found in order`);
+		}
+
+		if (!adopt) {
 			await db.q(migration.sql.do);
+		}
 
 		await db.q(/*sql*/`
 			INSERT INTO ${this.state.tableName} (name, do_sql, do_hash, undo_sql, undo_hash, exec_date)
@@ -131,11 +179,14 @@ export class Process {
 		const current = this.state.tableByName[name];
 		const migration = this.state.migrationsByName[name];
 
-		if (current)
+		if (!migration) {
+			throw new Error(`Migration "${name}" not found in order`);
+		}
+
+		if (current?.sql.undo)
 			await db.q(current.sql.undo);
 
-		if (migration)
-			await db.q(migration.sql.do);
+		await db.q(migration.sql.do);
 
 		await db.q(/*sql*/`
 			UPDATE ${this.state.tableName}

@@ -1,4 +1,4 @@
-FROM node:iron-alpine as build
+FROM node:iron-alpine AS build
 
 WORKDIR /migrator
 
@@ -11,9 +11,11 @@ COPY . .
 
 RUN npm run build && rm -rf src
 
-FROM node:iron-alpine as app
+FROM node:iron-alpine AS app
 
 WORKDIR /migrator
+
+RUN apk add --no-cache postgresql16-client
 
 ADD ./package.json .
 ADD ./package-lock.json .
