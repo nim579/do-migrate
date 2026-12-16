@@ -1,28 +1,23 @@
-FROM node:iron-alpine AS build
+FROM --platform=$BUILDPLATFORM node:24-alpine3.24 AS build
 
 WORKDIR /migrator
 
-ADD ./package.json .
-ADD ./package-lock.json .
-
+COPY package.json package-lock.json ./
 RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
 
-COPY . .
-
-RUN npm run build && rm -rf src
-
-FROM node:iron-alpine AS app
+FROM node:24-alpine3.24 AS app
 
 WORKDIR /migrator
 
 RUN apk add --no-cache postgresql16-client
 
-ADD ./package.json .
-ADD ./package-lock.json .
-
-RUN npm ci --omit dev
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
 COPY ./bin ./bin
 COPY --from=build /migrator/lib ./lib
 
-ENTRYPOINT ["npm", "start", "--"]
+ENTRYPOINT ["node", "bin/do-migrate.js"]

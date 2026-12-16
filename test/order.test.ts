@@ -1,53 +1,23 @@
-import assert from 'node:assert';
-import { parseOrder, serializeOrder } from '../src/order.js';
+import assert from 'node:assert/strict';
+import { baselineOrder, parseOrder } from '../src/order.js';
 
-describe('parseOrder', () => {
-	it('parses plain list without directives', () => {
-		const parsed = parseOrder('a\nb\nc\n');
-		assert.deepEqual(parsed, {
-			baseline: [],
-			features: ['a', 'b', 'c'],
-			shrink: [],
-			hasBaseline: false,
-		});
+describe('order', () => {
+	it('supports plain lists, comments, blank lines and stable sections', () => {
+		assert.deepEqual(parseOrder('a\nb'), { baseline: [], features: ['a','b'], hasBaseline: false });
+		assert.deepEqual(parseOrder('a\n # comment\n\n @baseline\n b\n'), { baseline: ['a'], features: ['b'], hasBaseline: true });
 	});
-
-	it('parses @baseline and @shrink', () => {
-		const parsed = parseOrder(`
-# comment
-init_a
-init_b
-@baseline
-feature_1
-feature_2
-
-@shrink
-old_1
-old_2
-`);
-		assert.deepEqual(parsed, {
-			baseline: ['init_a', 'init_b'],
-			features: ['feature_1', 'feature_2'],
-			shrink: ['old_1', 'old_2'],
-			hasBaseline: true,
-		});
+	for (const content of ['a\n@baseline\na', '@baseline\n@baseline', 'a\n@shrink', '~inited~', '~shrink~', '@other', '../a', '<<<<<<< HEAD']) {
+		it('rejects ' + JSON.stringify(content), () => assert.throws(() => parseOrder(content)));
+	}
+	it('promotes only through the specified migration and preserves comments', () => {
+		const raw = '# init\r\na\r\n@baseline\r\nb\r\n# feature\r\nc\r\n';
+		const next = baselineOrder(raw, 'b');
+		assert.equal(next, '# init\r\na\r\nb\r\n@baseline\r\n# feature\r\nc\r\n');
+		assert.equal(baselineOrder(next, 'b'), next);
+		assert.throws(() => baselineOrder(next, 'a'), /backwards/);
+		assert.throws(() => baselineOrder(next, 'other'), /Unknown/);
 	});
-
-	it('rejects duplicate @baseline', () => {
-		assert.throws(() => parseOrder('a\n@baseline\nb\n@baseline\n'), /only one @baseline/);
-	});
-
-	it('rejects migration before overlap with @shrink', () => {
-		assert.throws(() => parseOrder('a\n@baseline\nb\n@shrink\na\n'), /both in order and @shrink/);
-	});
-
-	it('rejects duplicate names', () => {
-		assert.throws(() => parseOrder('a\na\n'), /duplicate/);
-	});
-
-	it('roundtrips serialize', () => {
-		const parsed = parseOrder('init\n@baseline\nf1\n\n@shrink\nold\n');
-		const again = parseOrder(serializeOrder(parsed));
-		assert.deepEqual(again, parsed);
+	it('promotes all, including a final line without a newline', () => {
+		assert.equal(baselineOrder('a\nb'), 'a\nb\n@baseline\n');
 	});
 });

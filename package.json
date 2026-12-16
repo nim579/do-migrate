@@ -4,6 +4,11 @@
   "description": "PostgreSQL migrator",
   "main": "lib/index.js",
   "type": "module",
+  "files": [
+    "lib",
+    "bin",
+    "MIGRATION.md"
+  ],
   "bin": {
     "do-migrate": "./bin/do-migrate.js"
   },
@@ -12,6 +17,8 @@
     "build": "tsc",
     "lint": "eslint .",
     "prepublishOnly": "npm run build",
+    "postpublish": "node scripts/publish-docker.mjs",
+    "docker:publish": "node scripts/publish-docker.mjs",
     "start": "node bin/do-migrate"
   },
   "repository": {
@@ -21,7 +28,6 @@
   "author": "Nick Iv (nim579)",
   "license": "MIT",
   "dependencies": {
-    "@commander-js/extra-typings": "^14.0.0",
     "commander": "^14.0.3",
     "dotenv": "^17.4.2",
     "pg": "^8.22.0"

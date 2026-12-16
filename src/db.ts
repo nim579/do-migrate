@@ -96,7 +96,8 @@ export class DB {
 			return result;
 		} catch (error) {
 			try {
-				await client.query('ROLLBACK');
+				const result = await client.query('ROLLBACK');
+				if (error instanceof Error && result.command === 'ROLLBACK') Object.assign(error, { rolledBack: true });
 			} catch {
 				// ignore rollback errors
 			}

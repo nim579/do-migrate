@@ -1,10 +1,7 @@
 import dotenv from 'dotenv';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { DBConfig } from './db.js';
 import { StateConfig } from './state.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 if (process.env.NODE_ENV) {
 	dotenv.config({ path: `.env.${process.env.NODE_ENV}.local`, quiet: true });
@@ -56,10 +53,13 @@ export const db: DBConfig = {
 };
 
 export const migrations: StateConfig = {
-	path: getPathEnv('MIGRATOR_FILES_PATH', 'MITRATOR_FILES_PATH', path.resolve(__dirname, '../migrations')),
+	path: getPathEnv('MIGRATOR_FILES_PATH', 'MITRATOR_FILES_PATH', path.resolve('migrations')),
 	order_file: getPathEnv('MIGRATOR_ORDER_FILE', 'MITRATOR_ORDER_FILE', 'order'),
 	schema: get('MIGRATOR_DB_SCHEMA_NAME', 'public'),
 	table: get('MIGRATOR_TABLE_NAME', 'schema_versions'),
 };
 
-export default { db, migrations };
+export const allowDowngrade = process.env.MIGRATOR_ALLOW_DOWNGRADE === 'true';
+export const shadowDatabaseUrl = process.env.MIGRATOR_SHADOW_DATABASE_URL;
+
+export default { db, migrations, allowDowngrade, shadowDatabaseUrl };

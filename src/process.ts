@@ -1,207 +1,92 @@
 import { DB } from './db.js';
 import { State } from './state.js';
+import { Action, plan, type History, type PlanItem } from './plan.js';
+import { hash, readProject, type Project } from './project.js';
+import { restore, assertEmpty, executeDo } from './snapshot.js';
 
-export enum Action {
-	Skip = 'skip',
-	Shrink = 'shrink',
-	Remove = 'remove',
-	Change = 'change',
-	Add = 'add',
-	/** Insert history row without executing do.sql (baseline on non-empty DB). */
-	Adopt = 'adopt',
-}
+export { Action, type PlanItem } from './plan.js';
 
-export type PlanItem = { name: string; action: Action };
-
-function sleep(time = 1) {
-	return new Promise(resolve => setTimeout(resolve, time));
-}
+export type MigrateEvent = PlanItem & { success: boolean; durationMs: number };
+export type Notify = (event: MigrateEvent) => void;
 
 export class Process {
-	db: DB;
-	state: State;
+	constructor(readonly db: DB, readonly state: State, readonly allowDowngrade = false) {}
 
-	constructor(db: DB, state: State) {
-		this.db = db;
-		this.state = state;
+	private async prepare(db: DB, project: Project) {
+		await this.state.lock(db);
+		const history = await this.state.read(db);
+		const actions = plan(history, project, this.allowDowngrade);
+		if (actions.some(a => a.action === Action.Restore)) await assertEmpty(db, this.state.tableName);
+		return { history, actions };
 	}
 
 	async inspect(): Promise<PlanItem[]> {
-		await this.state.isReady;
-
-		const history = this.state.table.map(item => item.name);
-		const shrinkSet = new Set(this.state.shrinkNames);
-		const baselineNames = this.state.baselineMigrations.map(m => m.name);
-		const featureNames = this.state.featureMigrations.map(m => m.name);
-
-		const plan: PlanItem[] = [];
-
-		// 1) Explicit @shrink — drop history without undo
-		for (const name of this.state.shrinkNames) {
-			if (history.includes(name)) {
-				plan.push({ name, action: Action.Shrink });
-			}
-		}
-
-		const remainingHistory = history.filter(name => !shrinkSet.has(name));
-		const hadHistory = history.length > 0;
-		const willShrink = this.state.shrinkNames.some(name => history.includes(name));
-
-		// 2) Baseline zone — match by name only (no hash).
-		// New names: adopt when replacing history via @shrink on a live DB; otherwise add (execute).
-		for (const name of baselineNames) {
-			if (remainingHistory.includes(name)) {
-				plan.push({ name, action: Action.Skip });
-			} else {
-				plan.push({
-					name,
-					action: hadHistory && willShrink ? Action.Adopt : Action.Add,
-				});
-			}
-		}
-
-		// History still present after shrinks, excluding current baseline names → feature-zone diff
-		const featureHistory = remainingHistory.filter(name => !baselineNames.includes(name));
-
-		// 3) Feature zone — classic ordered diff with hash check
-		const skipActions: PlanItem[] = [];
-		const removeActions: PlanItem[] = [];
-		const addActions: PlanItem[] = [];
-		let diffIndex = 0;
-
-		while (diffIndex < featureHistory.length && diffIndex < featureNames.length) {
-			const histName = featureHistory[diffIndex];
-			const orderName = featureNames[diffIndex];
-			const sameName = histName === orderName;
-			const sameHash = this.state.tableByName[histName]?.hash.do ===
-				this.state.migrationsByName[orderName]?.hash.do;
-
-			if (sameName && sameHash) {
-				skipActions.push({ name: histName, action: Action.Skip });
-				diffIndex++;
-			} else {
-				break;
-			}
-		}
-
-		for (let i = diffIndex; i < featureHistory.length; i++) {
-			removeActions.unshift({ name: featureHistory[i], action: Action.Remove });
-		}
-
-		for (let i = diffIndex; i < featureNames.length; i++) {
-			addActions.push({ name: featureNames[i], action: Action.Add });
-		}
-
-		return [...plan, ...skipActions, ...removeActions, ...addActions];
+		const project = await readProject(this.state.config);
+		return this.db.transaction(async db => (await this.prepare(db, project)).actions);
 	}
 
-	async migrate(
-		notify?: (action: { name: string; action: Action; success: boolean; durationMs: number }) => void,
-		userActions?: PlanItem[]
-	) {
-		const actions = userActions || await this.inspect();
-
-		await this.db.transaction(async db => {
+	async migrate(notify?: Notify, expected?: PlanItem[]) {
+		const project = await readProject(this.state.config);
+		return this.db.transaction(async db => {
+			const { history, actions } = await this.prepare(db, project);
+			const denied = actions.find(item => item.blocked);
+			if (denied) throw new Error(denied.blocked + ' (' + denied.name + ')');
+			if (expected && JSON.stringify(actions) !== JSON.stringify(expected)) throw new Error('Stale plan. Inspect again');
+			if (!history.legacy && !history.migrations.length && !history.snapshot &&
+				!actions.some(a => a.action === Action.Restore)) await this.state.create(db);
 			for (const item of actions) {
-				await sleep(100);
-				const started = Date.now();
-
+				const start = Date.now();
 				try {
-					switch (item.action) {
-					case Action.Shrink:
-						await this.shrink(item.name, db);
-						break;
-					case Action.Remove:
-						await this.remove(item.name, db);
-						break;
-					case Action.Add:
-						await this.add(item.name, db, false);
-						break;
-					case Action.Adopt:
-						await this.add(item.name, db, true);
-						break;
-					case Action.Change:
-						await this.change(item.name, db);
-						break;
-					case Action.Skip:
-						break;
-					}
-
-					if (notify) {
-						notify({ ...item, success: true, durationMs: Date.now() - started });
-					}
+					await this.apply(db, project, history, item);
 				} catch (error) {
-					if (notify) {
-						notify({ ...item, success: false, durationMs: Date.now() - started });
-					}
+					notify?.({ ...item, success: false, durationMs: Date.now() - start });
 					throw error;
 				}
+				notify?.({ ...item, success: true, durationMs: Date.now() - start });
 			}
+			return actions;
 		});
 	}
 
-	private async shrink(name: string, db = this.db) {
-		await db.q(`DELETE FROM ${this.state.tableName} WHERE name = $1`, [name]);
-	}
+	private async apply(db: DB, project: Project, history: History, item: PlanItem) {
+		const table = this.state.tableName;
+		const { name, action, position } = item;
+		const floor = project.snapshot?.manifest.entries.length ?? 0;
+		const index = position! - floor - 1;
+		const migration = project.migrations[index];
 
-	private async remove(name: string, db = this.db) {
-		const current = this.state.tableByName[name];
-
-		if (current?.sql.undo)
-			await db.q(current.sql.undo);
-
-		await db.q(`DELETE FROM ${this.state.tableName} WHERE name = $1`, [name]);
-	}
-
-	private async add(name: string, db = this.db, adopt = false) {
-		const migration = this.state.migrationsByName[name];
-
-		if (!migration) {
-			throw new Error(`Migration "${name}" not found in order`);
+		switch (action) {
+		case Action.Skip: return;
+		case Action.Upgrade: return this.state.upgrade(db, history, project);
+		case Action.Restore:
+		case Action.Adopt: {
+			const snapshot = project.snapshot!;
+			if (action === Action.Restore) {
+				await restore(db, snapshot.sql);
+				await this.state.create(db);
+			} else await db.q(`DELETE FROM ${table} WHERE position <= $1`, [floor]);
+			const metadata = JSON.stringify(snapshot.manifest);
+			await db.q(`INSERT INTO ${table} (name, do_sql, do_hash, undo_sql, undo_hash, position, type)
+				VALUES ('@snapshot', $1, $2, NULL, $3, 0, 'snapshot')`, [metadata, hash(metadata), hash('')]);
+			return;
 		}
-
-		if (!adopt) {
-			await db.q(migration.sql.do);
+		case Action.Remove: {
+			const current = history.migrations[position! - (history.snapshot?.entries.length ?? 0) - 1];
+			await db.q(current.undoSql);
+			await db.q(`DELETE FROM ${table} WHERE name = $1`, [name]);
+			return;
 		}
-
-		await db.q(/*sql*/`
-			INSERT INTO ${this.state.tableName} (name, do_sql, do_hash, undo_sql, undo_hash, exec_date)
-			VALUES ($1, $2, $3, $4, $5, $6)
-		`, [
-			name,
-			migration.do.sql, migration.do.hash,
-			migration.undo.sql, migration.undo.hash,
-			new Date(),
-		]);
-	}
-
-	private async change(name: string, db = this.db) {
-		const current = this.state.tableByName[name];
-		const migration = this.state.migrationsByName[name];
-
-		if (!migration) {
-			throw new Error(`Migration "${name}" not found in order`);
+		case Action.Promote:
+		case Action.UpdateUndo:
+			await db.q(`UPDATE ${table} SET type = $2, undo_sql = $3, undo_hash = $4 WHERE name = $1`,
+				[name, index < project.stable ? 'stable' : 'feature', migration.undoSql, migration.undoHash]);
+			return;
+		case Action.Add:
+			await executeDo(db, migration);
+			await db.q(`INSERT INTO ${table} (name, do_sql, do_hash, undo_sql, undo_hash, position, type)
+				VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			[name, migration.doSql, migration.doHash, migration.undoSql, migration.undoHash, position,
+				index < project.stable ? 'stable' : 'feature']);
 		}
-
-		if (current?.sql.undo)
-			await db.q(current.sql.undo);
-
-		await db.q(migration.sql.do);
-
-		await db.q(/*sql*/`
-			UPDATE ${this.state.tableName}
-			SET
-				do_sql = $2,
-				do_hash = $3,
-				undo_sql = $4,
-				undo_hash = $5,
-				exec_date = $6
-			WHERE name = $1
-		`, [
-			name,
-			migration.do.sql, migration.do.hash,
-			migration.undo.sql, migration.undo.hash,
-			new Date(),
-		]);
 	}
 }

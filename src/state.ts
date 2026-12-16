@@ -1,194 +1,88 @@
-import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { DB } from './db.js';
-import { parseOrder, type ParsedOrder } from './order.js';
+import { hash, Migration, parseManifest, type Project, type StateConfig } from './project.js';
+import { type History } from './plan.js';
+
+export { hash, Migration, type StateConfig } from './project.js';
 
 export type VersionRecord = {
 	name: string;
 	do_hash: string;
 	do_sql: string;
 	undo_hash: string;
-	undo_sql: string;
+	undo_sql: string | null;
 	exec_date: Date;
+	position?: string | number;
+	type?: 'snapshot' | 'stable' | 'feature';
 };
 
-export type StateConfig = {
-	path: string;
-	order_file: string;
-	schema: string;
-	table: string;
-};
-
-export function hash(text: string) {
-	return createHash('sha256').update(text, 'utf8').digest('hex');
+export function identifier(name: string) {
+	return '"' + name.replaceAll('"', '""') + '"';
 }
 
-export class Migration {
-	private _name: string;
-	private doSql: string;
-	private undoSql: string;
-	private doHash: string;
-	private undoHash: string;
-
-	constructor(name: string, doSql: string, undoSql: string, doHash?: string, undoHash?: string) {
-		this._name = name;
-		this.doSql = doSql;
-		this.undoSql = undoSql;
-		this.doHash = doHash || hash(doSql);
-		this.undoHash = undoHash || hash(undoSql);
+export function decodeHistory(rows: VersionRecord[], legacy: boolean): History {
+	const result: History = { stable: 0, migrations: [], legacy };
+	for (const [i, row] of rows.entries()) {
+		const undo = row.undo_sql ?? '';
+		if (hash(row.do_sql) !== row.do_hash || hash(undo) !== row.undo_hash) throw new Error(`Invalid stored SQL hash for "${row.name}"`);
+		if (!legacy) {
+			if (row.type === 'snapshot') {
+				if (i || Number(row.position) !== 0 || row.name !== '@snapshot') throw new Error('Invalid snapshot row');
+				result.snapshot = parseManifest(row.do_sql);
+				continue;
+			}
+			const expected = (result.snapshot?.entries.length ?? 0) + result.migrations.length + 1;
+			if (Number(row.position) !== expected || !['stable', 'feature'].includes(row.type!)) throw new Error('Invalid migration position or type');
+			if (row.type === 'stable') {
+				if (result.stable !== result.migrations.length) throw new Error('Non-contiguous stable history');
+				result.stable++;
+			}
+		}
+		result.migrations.push(new Migration(row.name, row.do_sql, undo, row.do_hash, row.undo_hash));
 	}
-
-	get name() {
-		return this._name;
-	}
-
-	get sql() {
-		return {
-			do: this.doSql,
-			undo: this.undoSql,
-		};
-	}
-
-	get hash() {
-		return {
-			do: this.doHash,
-			undo: this.undoHash,
-		};
-	}
-
-	get do() {
-		return {
-			sql: this.doSql,
-			hash: this.doHash,
-		};
-	}
-
-	get undo() {
-		return {
-			sql: this.undoSql,
-			hash: this.undoHash,
-		};
-	}
+	return result;
 }
 
 export class State {
-	private parsed: ParsedOrder = { baseline: [], features: [], shrink: [], hasBaseline: false };
-	table: Migration[] = [];
-	/** Baseline-zone migrations (before @baseline). */
-	baselineMigrations: Migration[] = [];
-	/** Feature-zone migrations (after @baseline, or all when marker absent). */
-	featureMigrations: Migration[] = [];
-	/** Active migrations in order: baseline + features. */
-	migrations: Migration[] = [];
-	/** Names under @shrink. */
-	shrinkNames: string[] = [];
-	hasBaseline = false;
-	isReady: Promise<boolean>;
-
-	get tableByName() {
-		return this.table.reduce((mem, migration) => {
-			mem[migration.name] = migration;
-			return mem;
-		}, {} as Record<string, Migration>);
+	readonly tableName: string;
+	constructor(readonly config: StateConfig) {
+		this.tableName = identifier(config.schema) + '.' + identifier(config.table);
 	}
 
-	get migrationsByName() {
-		return this.migrations.reduce((mem, migration) => {
-			mem[migration.name] = migration;
-			return mem;
-		}, {} as Record<string, Migration>);
+	async lock(db: DB) {
+		await db.q('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [this.config.schema, this.config.table]);
 	}
 
-	get baselineByName() {
-		return this.baselineMigrations.reduce((mem, migration) => {
-			mem[migration.name] = migration;
-			return mem;
-		}, {} as Record<string, Migration>);
+	async read(db: DB): Promise<History> {
+		const columns = await db.r<{ attname: string }>(
+			'SELECT attname FROM pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped', [this.tableName]);
+		if (!columns.length) return { migrations: [], stable: 0 };
+		const names = new Set(columns.map(c => c.attname));
+		if (names.has('position') !== names.has('type')) throw new Error('Incomplete v4 metadata columns');
+		const legacy = !names.has('position');
+		return decodeHistory(await db.r<VersionRecord>(`SELECT * FROM ${this.tableName} ORDER BY ${legacy ? 'exec_date' : 'position'}`), legacy);
 	}
 
-	get tableName() {
-		const { schema, table } = this.config;
-		return `"${schema}"."${table}"`;
+	async create(db: DB) {
+		await db.q(`CREATE TABLE IF NOT EXISTS ${this.tableName} (
+			name varchar(255) NOT NULL UNIQUE,
+			do_hash varchar(64) NOT NULL, do_sql text NOT NULL,
+			undo_hash varchar(64) NOT NULL, undo_sql text,
+			exec_date timestamptz NOT NULL DEFAULT now(),
+			position bigint NOT NULL UNIQUE,
+			type text NOT NULL CHECK (type IN ('stable','feature','snapshot'))
+		)`);
 	}
 
-	get migrationsPath() {
-		return this.config.path;
-	}
-
-	get orderFileName() {
-		return this.config.order_file;
-	}
-
-	get schemaName() {
-		return this.config.schema;
-	}
-
-	get syncTableName() {
-		return this.config.table;
-	}
-
-	constructor(private db: DB, private config: StateConfig) {
-		this.db = db;
-		this.config = config;
-
-		this.isReady = this.init();
-	}
-
-	protected async init() {
-		await this.initTable();
-		await this.initOrder();
-		await this.initMigrations();
-
-		return true;
-	}
-
-	private async initTable() {
-		await this.db.q(/*sql*/`
-			CREATE TABLE IF NOT EXISTS ${this.tableName} (
-				name varchar(255) NOT NULL UNIQUE,
-				do_hash varchar(64) NOT NULL,
-				do_sql text NOT NULL,
-				undo_hash varchar(64) NOT NULL,
-				undo_sql text,
-				exec_date timestamp with time zone NOT NULL DEFAULT now()
-			)
-		`);
-
-		const result = await this.db.r<VersionRecord>(/*sql*/`SELECT * FROM ${this.tableName} ORDER BY exec_date`);
-
-		this.table = result.map(item => {
-			return new Migration(item.name, item.do_sql, item.undo_sql || '', item.do_hash, item.undo_hash);
-		});
-	}
-
-	private async initOrder() {
-		const file = await this._loadFile(this.config.order_file);
-		this.parsed = parseOrder(file);
-		this.shrinkNames = [...this.parsed.shrink];
-		this.hasBaseline = this.parsed.hasBaseline;
-	}
-
-	private async initMigrations() {
-		const names = [...this.parsed.baseline, ...this.parsed.features];
-		const migrations: Record<string, Migration> = {};
-
-		await Promise.all(names.map(async name => {
-			const doSql = await this._loadFile(`${name}.do.sql`);
-			const undoSql = await this._loadFile(`${name}.undo.sql`);
-
-			migrations[name] = new Migration(name, doSql, undoSql);
-		}));
-
-		this.baselineMigrations = this.parsed.baseline.map(name => migrations[name]);
-		this.featureMigrations = this.parsed.features.map(name => migrations[name]);
-		this.migrations = [...this.baselineMigrations, ...this.featureMigrations];
-	}
-
-	private _loadFile(fileName: string) {
-		return readFile(
-			path.resolve(this.config.path, fileName),
-			'utf8'
-		);
+	async upgrade(db: DB, history: History, project: Project) {
+		await db.q(`ALTER TABLE ${this.tableName} ADD COLUMN position bigint, ADD COLUMN type text`);
+		if (history.migrations.length) {
+			await db.q(`UPDATE ${this.tableName} AS v SET position = m.pos,
+				type = CASE WHEN m.pos <= $2 THEN 'stable' ELSE 'feature' END
+				FROM unnest($1::text[]) WITH ORDINALITY AS m(name,pos) WHERE v.name = m.name`,
+			[project.migrations.map(m => m.name), project.stable]);
+		}
+		await db.q(`ALTER TABLE ${this.tableName} ALTER COLUMN position SET NOT NULL,
+			ALTER COLUMN type SET NOT NULL, ADD UNIQUE (position),
+			ADD CHECK (type IN ('stable','feature','snapshot'))`);
 	}
 }

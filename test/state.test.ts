@@ -1,124 +1,76 @@
-import assert from 'node:assert';
+import assert from 'node:assert/strict';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { DB } from '../src/db.js';
-import { Migration, State, hash } from '../src/state.js';
-import * as config from '../src/config.js';
-import pg from 'pg';
+import { readFile } from 'node:fs/promises';
+import { MockedDB } from './mocks.js';
+import { decodeHistory, hash, Migration, State, type VersionRecord } from '../src/state.js';
+import { Process } from '../src/process.js';
+import { legacyDump, normalizeDump } from '../src/snapshot.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const config = { schema: 'public', table: 'schema_versions', path: path.resolve('test/migrations'), order_file: 'order' };
 
-class MockedDB extends DB {
-	requests: { query: string; values: any[]; }[] = [];
-
-	mocks: { query: string; values: any[]; result: any }[] = [];
-
-	initialize() { }
-
-	q<Result extends object>(query: { query: string; values?: any[] | undefined; }): Promise<pg.QueryResult<Result>>;
-	q<Result extends object>(query: string, values?: any[] | undefined): Promise<pg.QueryResult<Result>>;
-	q<Result extends object = any>(query: string | { query: string; values?: any[] | undefined; }, values?: any[] | undefined): Promise<pg.QueryResult<Result>> {
-		if (typeof query != 'string') {
-			values = query.values || values;
-			query = query.query;
-		}
-
-		const vals = Array.isArray(values)
-			? values
-			: [];
-
-		this.requests.push({ query, values: vals });
-
-		const mock = this.mocks.find(mock => mock.query === query && JSON.stringify(vals) === JSON.stringify(mock.values));
-
-		const result: pg.QueryResult<Result> = {
-			rows: mock?.result || [],
-			rowCount: mock?.result.length || 0,
-			command: query,
-			fields: [],
-			oid: 0
-		};
-
-		return Promise.resolve(result);
-	}
+function record(name: string, position: number, type: VersionRecord['type'] = 'feature', sql = 'do', undo = 'undo'): VersionRecord {
+	return { name, position, type, do_sql: sql, undo_sql: undo, do_hash: hash(sql), undo_hash: hash(undo), exec_date: new Date() };
 }
 
-describe('State', () => {
-	it('constructor', async () => {
-		const schema = `schema_${Math.floor(Math.random() * 100000)}`;
-		const table = `table_${Math.floor(Math.random() * 100000)}`;
-
-		const db = new MockedDB(config.db, 'init');
-		db.mocks = [
-			{
-				query: `SELECT * FROM "${schema}"."${table}" ORDER BY exec_date`,
-				values: [],
-				result: [
-					{
-						name: 'initial',
-						do_hash: hash('CREATE TABLE test (id: int);'), do_sql: 'CREATE TABLE test (id: int);',
-						undo_hash: hash('DROP TABLE test;'), undo_sql: 'DROP TABLE test;',
-						exec_date: new Date(),
-					},
-				],
-			},
-		];
-
-		const state = new State(db, {
-			path: path.resolve(__dirname, './migrations'),
-			order_file: 'order',
-			schema,
-			table,
-		});
-
-		const result = await new Promise(resolve => {
-			state.isReady.then(result => resolve(result));
-			setTimeout(() => resolve(false), 10000).unref();
-		});
-
-		assert.equal(result, true);
-
-		assert.equal(state.tableName, `"${schema}"."${table}"`);
-		assert.notEqual(state.tableByName['initial'], null);
-		assert.equal(state.tableByName['some_fix'], null);
-		assert.notEqual(state.migrationsByName['initial'], null);
-		assert.notEqual(state.migrationsByName['some_fix'], null);
-
-		assert.equal(state.table[0]?.name, 'initial');
-		assert.equal(state.table[1]?.name, null);
-		assert.equal(state.migrations[0]?.name, 'initial');
-		assert.equal(state.migrations[1]?.name, 'some_fix');
-		assert.equal(state.migrations[2]?.name, null);
-
-		assert.equal(state.table[0]?.do.sql, 'CREATE TABLE test (id: int);');
-		assert.equal(state.migrations[0]?.do.sql, 'CREATE TABLE test (\n\tkey varchar(255) UNIQUE,\n\tvalue text\n);\n');
-		assert.equal(state.table[0]?.undo.sql, 'DROP TABLE test;');
-		assert.equal(state.migrations[0]?.undo.sql, 'DROP TABLE test;\n');
-
-		assert.equal(db.requests[1]?.query, `SELECT * FROM "${schema}"."${table}" ORDER BY exec_date`);
+describe('state and execution', () => {
+	it('checks metadata integrity before using the stored undo SQL', () => {
+		const a = record('a',1);
+		assert.throws(() => decodeHistory([{ ...a, undo_sql: 'corrupted' }],false), /hash/);
+		assert.throws(() => decodeHistory([record('a',2)],false), /position/);
+		assert.throws(() => decodeHistory([a,record('b',2,'stable')],false), /contiguous/);
 	});
-});
+	it('normalizes only pg_dump wrapper commands', () => {
+		const body = '-- Dumped from database version 17\n\\restrict abc\n-- PostgreSQL database dump complete\n--\n';
+		const raw = '--\n-- PostgreSQL database dump\n--\n\n\\restrict Key123\n\n' + body + '\n\\unrestrict Key123\n';
+		assert.equal(normalizeDump(raw),body);
+		assert.equal(normalizeDump(body),body);
+		assert.throws(() => normalizeDump(raw.slice(0,-8)), /Incomplete/);
+	});
 
-describe('Migration', () => {
-	it ('constructor', () => {
-		const mig1 = new Migration('test', 'CREATE TABLE test (id: int);', 'DROP TABLE test;');
+	it('can replay a standard v3 init without rewriting its stored SQL', () => {
+		const sql = '-- Baseline snapshot generated by do-migrate\n-- date\n\n--\n-- PostgreSQL database dump\n--\n\n\\restrict Key123\nCREATE SCHEMA public;\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict Key123\n';
+		const migration = new Migration('init',sql,'-- Undo for baseline snapshot.\nDROP SCHEMA public CASCADE;');
+		const dump = legacyDump(migration)!;
+		assert.match(dump,/CREATE SCHEMA IF NOT EXISTS public/);
+		assert.doesNotMatch(dump,/restrict/);
+		assert.equal(migration.doHash,hash(sql));
+	});
 
-		assert.equal(mig1.name, 'test');
-		assert.equal(mig1.sql.do, 'CREATE TABLE test (id: int);');
-		assert.equal(mig1.sql.undo, 'DROP TABLE test;');
-		assert.equal(mig1.hash.do, hash('CREATE TABLE test (id: int);'));
-		assert.equal(mig1.hash.undo, hash('DROP TABLE test;'));
-		assert.equal(mig1.do.sql, mig1.sql.do);
-		assert.equal(mig1.undo.sql, mig1.sql.undo);
-		assert.equal(mig1.do.hash, mig1.hash.do);
-		assert.equal(mig1.undo.hash, mig1.hash.undo);
+	async function setup() {
+		const db = new MockedDB({},'test');
+		const rows = [record('initial',1,'feature',await readFile('test/migrations/initial.do.sql','utf8'),'old undo'),record('old',2,'feature','old do','stored undo')];
+		const state = new State(config);
+		state.read = async tx => {
+			assert.equal(tx,db);
+			assert.match(db.requests.at(-1)!.query,/advisory_xact_lock/);
+			return decodeHistory(rows,false);
+		};
+		return { rows, db, state, process: new Process(db,state) };
+	}
 
-		const mig2 = new Migration('test2', 'CREATE TABLE test2 (id: int);', 'DROP TABLE test2;', 'do_fake', 'undo_fake');
-
-		assert.equal(mig2.name, 'test2');
-		assert.equal(mig2.sql.do, 'CREATE TABLE test2 (id: int);');
-		assert.equal(mig2.sql.undo, 'DROP TABLE test2;');
-		assert.equal(mig2.hash.do, 'do_fake');
-		assert.equal(mig2.hash.undo, 'undo_fake');
+	it('locks before each read, inspects without writes and uses DB undo for missing files', async () => {
+		const { process, db } = await setup();
+		const expected = await process.inspect();
+		assert.equal(db.requests.length,1);
+		const events: string[] = [];
+		await process.migrate(e => events.push(e.action),expected);
+		assert.deepEqual(events,['update-undo','remove','add']);
+		assert.ok(db.requests.some(r => r.query === 'stored undo'));
+		assert.ok(db.requests.some(r => r.query.startsWith('UPDATE') && r.values[2] === 'DROP TABLE test;\n'));
+		assert.equal(db.requests.filter(r => r.query.includes('advisory_xact_lock')).length,2);
+	});
+	it('does not execute stale or manually supplied operations', async () => {
+		const { process, rows, db } = await setup();
+		const expected = await process.inspect();
+		rows.pop();
+		await assert.rejects(process.migrate(undefined,expected),/Stale plan/);
+		await assert.rejects(process.migrate(undefined,[]),/Stale plan/);
+		assert.ok(db.requests.every(r => r.query.startsWith('SELECT')));
+	});
+	it('preflights the entire plan before the first change', async () => {
+		const { process, rows, db } = await setup();
+		rows[1] = record('old',2,'feature','old do','');
+		await assert.rejects(process.migrate(),/UNSAFE_UNDO/);
+		assert.ok(db.requests.every(r => r.query.startsWith('SELECT')));
 	});
 });

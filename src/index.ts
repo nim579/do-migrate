@@ -1,64 +1,41 @@
 import envConfig from './config.js';
-import { DB } from './db.js';
-import { Process, Action } from './process.js';
-import { State, Migration } from './state.js';
-import { createBaseline, type BaselineResult } from './baseline.js';
+import { DB, type DBConfig } from './db.js';
+import { Process, type Notify, type PlanItem } from './process.js';
+import { State } from './state.js';
+import { createBaseline } from './baseline.js';
+import { checkProject, newMigration, type StateConfig } from './project.js';
+import { prune, verify, type PruneOptions } from './snapshot.js';
+
+export type Config = {
+	db?: DBConfig;
+	migrations?: Partial<StateConfig>;
+	allowDowngrade?: boolean;
+	shadowDatabaseUrl?: string;
+};
 
 export default class Migrator {
-	process: Process;
-	private db: DB;
-	private config: typeof envConfig;
+	readonly process: Process;
+	private readonly db: DB;
+	private readonly files: StateConfig;
+	private readonly shadowUrl?: string;
 
-	constructor(userConf?: { db?: Partial<typeof envConfig.db>; migrations?: Partial<typeof envConfig.migrations> }) {
-		const config = userConf
-			? {
-				db: { ...envConfig.db, ...userConf.db },
-				migrations: { ...envConfig.migrations, ...userConf.migrations },
-			}
-			: envConfig;
-
-		this.config = config;
-		this.db = new DB(config.db, 'migrator');
-		const state = new State(this.db, config.migrations);
-
-		this.process = new Process(this.db, state);
+	constructor(config: Config = {}) {
+		this.files = { ...envConfig.migrations, ...config.migrations };
+		this.shadowUrl = config.shadowDatabaseUrl ?? envConfig.shadowDatabaseUrl;
+		this.db = new DB({ ...envConfig.db, ...config.db }, 'migrator');
+		this.process = new Process(this.db, new State(this.files), config.allowDowngrade ?? envConfig.allowDowngrade);
 	}
 
-	inspect() {
-		return this.process.inspect();
-	}
-
-	migrate(
-		notify?: (action: { name: string; action: Action; success: boolean; durationMs: number }) => void,
-		userActions?: { name: string; action: Action }[]
-	) {
-		return this.process.migrate(notify, userActions);
-	}
-
-	/**
-	 * Dump live schema into init_{timestamp}, rewrite order with @baseline,
-	 * and move previous migrations into @shrink. Does not apply to DB —
-	 * call migrate() / --exec afterwards.
-	 */
-	baseline(name?: string): Promise<BaselineResult> {
-		return createBaseline({
-			db: this.config.db,
-			migrations: this.config.migrations,
-			name,
-		});
-	}
-
-	async close() {
-		await this.db.end();
-	}
+	inspect() { return this.process.inspect(); }
+	migrate(notify?: Notify, expected?: PlanItem[]) { return this.process.migrate(notify, expected); }
+	baseline(until?: string) { return createBaseline(this.files, until); }
+	newMigration(name: string, before?: string) { return newMigration(this.files, name, before); }
+	check(ref?: string) { return checkProject(this.files, ref); }
+	verify() { return verify(this.files, this.shadowUrl); }
+	prune(options?: PruneOptions) { return prune(this.files, options, this.shadowUrl); }
+	close() { return this.db.end(); }
 }
 
-export type Config = typeof envConfig;
-
-export {
-	Process,
-	State,
-	Action,
-	Migration,
-	createBaseline,
-};
+export { Process, State, createBaseline };
+export { Action, type PlanItem, type MigrateEvent } from './process.js';
+export { Migration } from './project.js';
