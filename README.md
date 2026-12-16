@@ -132,7 +132,7 @@ The optional plan is compared with the freshly calculated operations under the l
 
 ## Publishing npm and Docker releases
 
-From the release checkout, sign in to npm and Docker Hub. Select a Buildx builder that supports both `linux/amd64` and `linux/arm64`. Check the platforms with `docker buildx inspect --bootstrap`.
+From the release checkout, sign in to npm and Docker Hub. The first Docker publish creates a Buildx builder named `do-migrate-multiarch` with the `docker-container` driver. Later runs reuse it and its cache. This leaves your default builder and Docker image store unchanged. To use an existing multi-platform builder in CI, set `BUILDX_BUILDER` to its name. Check its platforms with `docker buildx inspect "$BUILDX_BUILDER" --bootstrap`.
 
 ```sh
 npm publish --dry-run
