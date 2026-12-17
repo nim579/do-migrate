@@ -85,6 +85,38 @@ describe('PostgreSQL integration', function () {
 		});
 	});
 
+	it('rolls back the legacy upgrade and new features together, then retries once', async () => {
+		await shadow(address, async ({ url, db }) => {
+			await setOrder('roles\n@baseline\nlabel\nitems\n');
+			const up = await readFile(file('roles.do.sql'),'utf8');
+			const down = await readFile(file('roles.undo.sql'),'utf8');
+			await db.q(up);
+			await db.q('CREATE TABLE schema_versions(name text UNIQUE,do_sql text,do_hash text,undo_sql text,undo_hash text,exec_date timestamptz DEFAULT now())');
+			await db.q('INSERT INTO schema_versions VALUES (\'roles\',$1,$2,$3,$4,now())',[up,hash(up),down,hash(down)]);
+			const m = migrator(url);
+			try {
+				const expected = await m.inspect();
+				assert.deepEqual(expected.map(a => a.action),[Action.Upgrade,Action.Add,Action.Add]);
+				const items = await readFile(file('items.do.sql'),'utf8');
+				await writeFile(file('items.do.sql'),'SELECT missing_column FROM roles;');
+				await assert.rejects(m.migrate(undefined,expected),/Stale plan/);
+				await assert.rejects(m.migrate(),/missing_column/);
+				assert.deepEqual(await db.r('SELECT name FROM schema_versions'),[{ name: 'roles' }]);
+				assert.deepEqual(await db.r(`SELECT column_name FROM information_schema.columns WHERE
+					table_schema = 'public' AND ((table_name = 'schema_versions' AND column_name IN ('position','type'))
+					OR (table_name = 'roles' AND column_name = 'label'))`),[]);
+				await writeFile(file('items.do.sql'),items);
+				assert.deepEqual(await m.migrate(undefined,expected),expected);
+				assert.deepEqual(await db.r('SELECT name, position::int, type FROM schema_versions ORDER BY position'),[
+					{ name: 'roles', position: 1, type: 'stable' },
+					{ name: 'label', position: 2, type: 'feature' },
+					{ name: 'items', position: 3, type: 'feature' },
+				]);
+				assert.ok((await m.migrate()).every(a => a.action === Action.Skip));
+			} finally { await m.close(); }
+		});
+	});
+
 	it('upgrades a populated six-column table without rerunning SQL', async () => {
 		await shadow(address, async ({ url, db }) => {
 			await setOrder('roles\n@baseline\n');

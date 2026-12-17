@@ -73,4 +73,12 @@ describe('state and execution', () => {
 		await assert.rejects(process.migrate(),/UNSAFE_UNDO/);
 		assert.ok(db.requests.every(r => r.query.startsWith('SELECT')));
 	});
+	it('diagnoses an incompatible legacy checkout before executing any DDL or undo', async () => {
+		const { process, rows, db, state } = await setup();
+		state.read = async () => decodeHistory(rows, true);
+		for (const run of [() => process.inspect(), () => process.migrate()]) {
+			await assert.rejects(run(), /Only in database\s+"old".*Only in order\s+"some_fix".*initial\.undo\.sql/s);
+		}
+		assert.ok(db.requests.every(r => r.query.startsWith('SELECT')));
+	});
 });

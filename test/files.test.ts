@@ -4,6 +4,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import Migrator from '../src/index.js';
+import { plan } from '../src/plan.js';
+import { Process } from '../src/process.js';
+import { MockedDB } from './mocks.js';
 import { saveSnapshot } from '../src/snapshot.js';
 import { entry, hash, Migration } from '../src/project.js';
 
@@ -39,6 +42,46 @@ describe('offline workflow', () => {
 		await assert.rejects(m.newMigration('orphan'),/already exists/);
 		assert.equal(await get('orphan.do.sql'),'keep me');
 		await assert.rejects(m.check(),/Unlisted/);
+	});
+	it('preserves explicit no-op undo only for stable migrations and blocks rollback', async () => {
+		const undo = '-- No-op: cannot restore previous values.\n';
+		await put('order','backfill\n');
+		await pair('backfill');
+		await put('backfill.undo.sql',undo);
+		await assert.rejects(m.check(),/Empty backfill\.undo\.sql/);
+		await put('order','backfill\n@baseline\n');
+		const project = await m.check();
+		assert.equal(project.migrations[0].undoHash,hash(undo));
+		const old = new Migration('backfill','SELECT 1;',undo);
+		assert.deepEqual(plan({ migrations: [old], stable: 0, legacy: true },project).map(i => i.action),['upgrade']);
+		assert.match(plan({ migrations: [old], stable: 1 },{ migrations: [], stable: 0, raw: '' },true)[0].blocked!,/UNSAFE_UNDO/);
+		for (const text of ['', '-- TODO', '-- No-op: ']) {
+			await put('backfill.undo.sql',text);
+			await assert.rejects(m.check(),/Empty backfill\.undo\.sql/);
+		}
+		await put('backfill.undo.sql',undo);
+		await put('backfill.do.sql',undo);
+		await assert.rejects(m.check(),/Empty backfill\.do\.sql/);
+	});
+	it('assigns positions only to existing rows before running new feature SQL', async () => {
+		await put('order','a\nb\n@baseline\nc\n');
+		await pair('a');
+		await pair('b');
+		await put('c.do.sql','SELECT 3;');
+		await put('c.undo.sql','SELECT 4;');
+		const project = await m.check();
+		const db = new MockedDB({},'test');
+		const state = m.process.state;
+		state.read = async () => ({ legacy: true, stable: 0, migrations: project.migrations.slice(0,2).reverse() });
+		const runner = new Process(db,state);
+		const expected = await runner.inspect();
+		assert.ok(db.requests.every(r => r.query.startsWith('SELECT pg_advisory_xact_lock')));
+		assert.deepEqual(await runner.migrate(undefined,expected),expected);
+		const queries = db.requests.filter(r => !r.query.startsWith('SELECT pg_advisory_xact_lock'));
+		assert.deepEqual(queries.map(r => r.query.split(' ')[0]),['ALTER','UPDATE','ALTER','SELECT','INSERT']);
+		assert.deepEqual(queries[1].values,[['a','b'],2]);
+		assert.equal(queries[3].query,'SELECT 3;');
+		assert.deepEqual(queries[4].values,['c','SELECT 3;',hash('SELECT 3;'),'SELECT 4;',hash('SELECT 4;'),3,'feature']);
 	});
 	it('plans prune without touching PostgreSQL or files and refuses missing shadow config', async () => {
 		await put('order','a\n@baseline\nb\n');

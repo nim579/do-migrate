@@ -79,7 +79,7 @@ export class State {
 			await db.q(`UPDATE ${this.tableName} AS v SET position = m.pos,
 				type = CASE WHEN m.pos <= $2 THEN 'stable' ELSE 'feature' END
 				FROM unnest($1::text[]) WITH ORDINALITY AS m(name,pos) WHERE v.name = m.name`,
-			[project.migrations.map(m => m.name), project.stable]);
+			[project.migrations.slice(0, history.migrations.length).map(m => m.name), project.stable]);
 		}
 		await db.q(`ALTER TABLE ${this.tableName} ALTER COLUMN position SET NOT NULL,
 			ALTER COLUMN type SET NOT NULL, ADD UNIQUE (position),

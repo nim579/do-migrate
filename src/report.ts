@@ -1,5 +1,6 @@
 import type { prune } from './snapshot.js';
 import { Action, type MigrateEvent, type PlanItem } from './process.js';
+import { LegacyMismatchError } from './plan.js';
 
 export function countByAction(items: Pick<PlanItem, 'action' | 'name'>[]) {
 	const counts: Partial<Record<Action, number>> = {};
@@ -68,8 +69,10 @@ export class Reporter {
 		const code = error instanceof Error && 'code' in error ? error.code : undefined;
 		const status = error instanceof Error && 'rolledBack' in error && error.rolledBack ? 'rolled_back' : 'failed';
 		const durationMs = Date.now() - this.started;
-		const result = { status, code, message, events: this.events, durationMs };
-		const text = `${status === 'rolled_back' ? 'Transaction rolled back' : 'Failed'} after ${durationMs}ms · ${code ? code + ' ' : ''}${message}`;
+		const details = error instanceof LegacyMismatchError ? error.details : undefined;
+		const result = { status, code, message, details, events: this.events, durationMs };
+		const prefix = code && !message.startsWith(code + ':') ? code + ' ' : '';
+		const text = `${status === 'rolled_back' ? 'Transaction rolled back' : 'Failed'} after ${durationMs}ms · ${prefix}${message}`;
 		if (this.json) this.write(result, text);
 		else process.stderr.write(text + '\n');
 	}

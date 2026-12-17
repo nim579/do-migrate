@@ -1,6 +1,6 @@
 # Upgrading do-migrate to v4
 
-You can move directly from v1, v2 or v3. Use a separate deployment for the metadata upgrade. Start with the **exact release running on each database**. Keep the old SQL files and a database backup until you have verified the transition.
+You can move directly from v1, v2 or v3. Start with the **exact release running on each database**. You can include new feature migrations in the same deployment when all previously applied migrations are stable. Keep the old SQL files and a database backup until you have verified the transition.
 
 ## What changes
 
@@ -16,7 +16,7 @@ You can move directly from v1, v2 or v3. Use a separate deployment for the metad
 ## 1. Prepare each environment
 
 1. Save a recoverable database backup, including the metadata table. Record the deployed Git revision, migration folder, order file, table and schema. Stop concurrent migration jobs while changing runner versions.
-2. Check out the matching release and use the version-specific steps below. Do not mix the conversion with a feature change, SQL cleanup, line-ending conversion or prune.
+2. Check out the matching release and use the version-specific steps below. Keep deployed SQL and line endings unchanged. Postpone prune until every database has completed the conversion.
 3. Compare the database rows with the released SQL pairs. Substitute your configured schema and table in the query.
 
 ```sql
@@ -26,6 +26,8 @@ ORDER BY exec_date, name;
 ```
 
 All three legacy versions used six columns. They did not record the stable boundary. Timestamps can tie, particularly in v1. The first v4 run assigns positions from the reviewed `order` and types from its marker. It checks the complete set of names and both hashes against the stored SQL and files. Only the operator can confirm that the order reflects the deployed history. A matching table alone cannot establish that the live schema was never edited manually.
+
+If a released backfill has a one-line undo file such as `-- No-op: cannot restore previous values.`, keep its exact bytes. Place `@baseline` after the released migrations in the order file before running validation. V4 accepts this explicit marker with a reason only for stable undo files. Even `--allow-downgrade` cannot roll back that migration. Empty files and ordinary placeholder comments still fail validation.
 
 ### From v1
 
@@ -89,7 +91,26 @@ do-migrate check --path ./migrations
 do-migrate --path ./migrations --verbose
 ```
 
-On a populated, compatible legacy table the plan should contain **only** `upgrade`. If you see `add` for every migration, stop and check the database, schema and table settings. A missing table looks like a new installation. An empty table can produce both `upgrade` and new work. Never use a fresh metadata table to bypass a mismatch on a live schema.
+For a populated legacy table, review the plan before applying it. Both paths require the names and both SQL hashes of all existing rows to match.
+
+| Legacy rows match | Expected plan |
+| --- | --- |
+| The entire order, including any features | Only `upgrade` |
+| Exactly the migrations above `@baseline` | `upgrade`, then `add` for every new feature below the marker, in file order |
+| Anything else, including only some features | `LEGACY_MISMATCH` before any changes |
+
+For example, given this order and an existing database with only `users` and `payments`, the first run upgrades two metadata rows and applies `payment_index` at position 3. If the index creation fails, PostgreSQL rolls back both the metadata upgrade and the new SQL. Correct the feature and retry the same command.
+
+```text
+users
+payments
+@baseline
+payment_index
+```
+
+With a plain order, the entire list must match. If an environment already has some features applied, convert it using its matching deployed files, then deploy the new features normally. Do not mark unreviewed features stable to force a match.
+
+If you see `add` for every migration, stop and check the database, schema and table settings. A missing table looks like a new installation. An empty table can produce both `upgrade` and new work. Never use a fresh metadata table to bypass a mismatch on a live schema.
 
 ```sh
 do-migrate --path ./migrations --exec
@@ -114,6 +135,17 @@ Check the stable prefix and feature suffix. If the conversion transaction fails,
 - Wait until every supported database has the chosen prefix before running `prune --exec`. Retain the migrations needed for your rollback window. Rehearse a fresh restore and an existing database upgrade on copies.
 
 ## Incomplete history
+
+Run `do-migrate --path ./migrations` without `--exec` against the affected database. The offline `check` command cannot compare files with database rows. Check whether the existing rows match the whole order or exactly the stable part. A marker cannot fix a changed SQL hash or a missing historical file.
+
+| Diagnostic | How to proceed |
+| --- | --- |
+| Only in order | Check for missing stable rows or partially deployed features. Only a completely new feature section may be added during conversion. |
+| Only in database | Check for a previously deployed feature, a renamed migration or an incomplete checkout. Recover the matching deployed order and SQL files. |
+| Changed SQL | Compare the named do or undo file with the archived release. Even CRLF vs LF changes the hash. |
+| Snapshot present | Convert using the matching pre-prune release before deploying the snapshot. |
+
+Use `--json` for `details.onlyInDatabase`, `details.onlyInOrder` and `details.changed` when comparing pairs. Changed files include both SHA-256 hashes without exposing SQL. Review the marker, order and any planned feature additions before executing.
 
 `LEGACY_MISMATCH` means that the files do not describe the rows on that database. Check the original Git tag, both SQL hashes, line endings, legacy file paths and the actual metadata table. V1–v3 sometimes retained old undo SQL after file edits. Recover the historical files from the release artifact or the stored `do_sql` and `undo_sql`, preserving exact bytes. Review before committing them. Move orphaned pairs outside the directory.
 

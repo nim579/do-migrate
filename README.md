@@ -1,6 +1,6 @@
 # Do Migrate 4
 
-PostgreSQL migrations for projects that deploy different Git branches to the same database. Requires Node.js 20 or later. See [Upgrading from v1, v2 or v3](MIGRATION.md) before the first deployment on an existing database.
+PostgreSQL migrations for projects that deploy different Git branches to the same database. Requires Node.js 20 or later. See [Upgrading from v1, v2 or v3](MIGRATION.md) before the first deployment on an existing database. When the legacy rows match exactly the migrations above `@baseline`, the first run upgrades the metadata and applies new features below the marker in one transaction.
 
 ## Start a project
 

@@ -82,9 +82,18 @@ export async function readOptional(file: string) {
 	}
 }
 
-function sqlContent(content: string | undefined, file: string) {
+// Preserve the original bytes of explicitly irreversible legacy backfills.
+export function isNoOpUndo(sql: string) {
+	return /^--[ \t]*no-op:[ \t]*\S[^\r\n]*$/i.test(sql.trim());
+}
+
+function sqlContent(content: string | undefined, file: string, stableUndo = false) {
 	if (content === undefined) throw new Error(`Missing ${file}`);
-	if (!content.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, '').trim()) throw new Error(`Empty ${file}`);
+	if (stableUndo && isNoOpUndo(content)) return content;
+	if (!content.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, '').trim()) {
+		const hint = file.endsWith('.undo.sql') ? '. Keep deployed migrations and their original SQL. See MIGRATION.md' : '';
+		throw new Error(`Empty ${file}${hint}`);
+	}
 	return content;
 }
 
@@ -101,9 +110,10 @@ export async function readProject(config: StateConfig, read: Reader = file => re
 	// Git-backed readers start a process per file. Bound concurrency for long histories.
 	const loadMigration = async (name: string) => {
 		if (covered.has(name)) throw new Error(`Migration "${name}" already in snapshot`);
-		const load = async (file: string) => sqlContent(await read(file), file);
-		const migration = new Migration(name, await load(name + '.do.sql'), await load(name + '.undo.sql'));
-		if (migration.undoSql.startsWith('-- Undo for baseline snapshot.') && !order.baseline.includes(name)) {
+		const stable = order.baseline.includes(name);
+		const load = async (file: string, stableUndo = false) => sqlContent(await read(file), file, stableUndo);
+		const migration = new Migration(name, await load(name + '.do.sql'), await load(name + '.undo.sql', stable));
+		if (migration.undoSql.startsWith('-- Undo for baseline snapshot.') && !stable) {
 			throw new Error('A v3 snapshot must remain above @baseline. See MIGRATION.md');
 		}
 		return migration;

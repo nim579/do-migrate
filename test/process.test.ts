@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { plan, type History } from '../src/plan.js';
+import { LegacyMismatchError, plan, type History } from '../src/plan.js';
 import { checkAgainst, entry, hash, Migration, type Project, type Manifest } from '../src/project.js';
 import { pruneCount } from '../src/snapshot.js';
 
@@ -92,6 +92,50 @@ describe('plan', () => {
 		for (const dest of [target('a'), target('abc'), target('ac'), target('','','ab')]) {
 			assert.throws(() => plan(legacy,dest,true), /LEGACY_MISMATCH/);
 		}
+	});
+	it('upgrades an exact legacy baseline then adds only new features in order', () => {
+		const legacy = { ...db('', 'ba'), legacy: true };
+		const project = target('ab', 'cd');
+		const items = plan(legacy, project);
+		assert.deepEqual(items.map(i => [i.action, i.name, i.position]), [
+			['upgrade', 'schema_versions', undefined], ['add', 'c', 3], ['add', 'd', 4],
+		]);
+		assert.deepEqual(items.slice(1), plan(db('ab'), project).slice(2));
+		assert.deepEqual(steps({ ...db('', 'badc'), legacy: true }, project), ['upgrade schema_versions']);
+		assert.deepEqual(steps({ ...db(''), legacy: true }, target('a', 'b')), ['upgrade schema_versions', 'add a', 'add b']);
+	});
+	it('never infers a baseline from a partial feature history or a changed SQL pair', () => {
+		const legacy = { ...db('', 'ab'), legacy: true };
+		for (const dest of [target('', 'abc'), target('a', 'bc'), target('ac', 'b'), target('abx', 'c'), target('ab','c','x')]) {
+			assert.throws(() => plan(legacy, dest, true), /LEGACY_MISMATCH/);
+		}
+		for (const changed of [new Migration('b', 'edited', 'undo b'), new Migration('b', 'do b', 'edited')]) {
+			const dest = target('ab', 'cd');
+			dest.migrations[1] = changed;
+			assert.throws(() => plan(legacy, dest, true), /LEGACY_MISMATCH/);
+		}
+	});
+	it('reports each legacy difference without exposing SQL contents', () => {
+		const source = { ...db('', 'abc'), legacy: true };
+		const dest = target('ab', 'd');
+		source.migrations[0] = new Migration('a', 'sensitive SQL', 'undo a');
+		source.migrations[1] = new Migration('b', 'do b', 'undo b\r\n');
+		dest.migrations[1] = new Migration('b', 'do b', 'undo b\n');
+		assert.throws(() => plan(source, dest, true), error => {
+			assert.ok(error instanceof LegacyMismatchError);
+			assert.equal(error.code, 'LEGACY_MISMATCH');
+			assert.deepEqual(error.details?.onlyInDatabase, ['c']);
+			assert.deepEqual(error.details?.onlyInOrder, ['d']);
+			assert.deepEqual(error.details?.changed.map(c => [c.file, c.lineEndingsOnly]),
+				[['a.do.sql', false], ['b.undo.sql', true]]);
+			assert.match(error.message, /a\.do\.sql/);
+			assert.match(error.message, /b\.undo\.sql.*CRLF\/LF only/);
+			assert.doesNotMatch(error.message + JSON.stringify(error.details), /sensitive SQL/);
+			return true;
+		});
+	});
+	it('explains why a pruned checkout cannot upgrade a populated legacy table', () => {
+		assert.throws(() => plan({ ...db('', 'ab'), legacy: true }, target('b', '', 'a')), /LEGACY_MISMATCH: Snapshot present/);
 	});
 	it('checks stable SQL across compaction in Git', () => {
 		checkAgainst(target('b','c','a'), target('ab'));

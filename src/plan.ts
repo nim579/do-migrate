@@ -1,4 +1,4 @@
-import { entry, hash, type Entry, type Manifest, type Migration, type Project, same, stableEntries } from './project.js';
+import { entry, hash, isNoOpUndo, type Entry, type Manifest, type Migration, type Project, same, stableEntries } from './project.js';
 
 export enum Action {
 	Skip = 'skip',
@@ -33,18 +33,84 @@ function assertPrefix(a: Entry[], b: Entry[]) {
 	}
 }
 
+type LegacyDiff = {
+	onlyInDatabase: string[];
+	onlyInOrder: string[];
+	changed: { file: string; databaseHash: string; fileHash: string; lineEndingsOnly: boolean }[];
+};
+
+export class LegacyMismatchError extends Error {
+	readonly code = 'LEGACY_MISMATCH';
+
+	constructor(message: string, readonly details?: LegacyDiff) {
+		super('LEGACY_MISMATCH: ' + message);
+	}
+}
+
+function checkLegacy(applied: Migration[], project: Project) {
+	if (!applied.length) return;
+	if (project.snapshot) {
+		throw new LegacyMismatchError('Snapshot present. Run v4 on the deployed files before prune. See MIGRATION.md');
+	}
+
+	// v1 transaction timestamps can tie. The released order supplies the positions.
+	const rows = new Map(applied.map(m => [m.name, m]));
+	// A new feature suffix is safe only when every legacy row belongs to the stable prefix.
+	if (applied.length === project.stable && project.migrations.slice(0, project.stable).every(m => {
+		const row = rows.get(m.name);
+		return row && same(row, m);
+	})) return;
+
+	const diff: LegacyDiff = { onlyInDatabase: [], onlyInOrder: [], changed: [] };
+	for (const migration of project.migrations) {
+		const row = rows.get(migration.name);
+		if (!row) {
+			diff.onlyInOrder.push(migration.name);
+			continue;
+		}
+		rows.delete(migration.name);
+		for (const part of ['do', 'undo'] as const) {
+			const stored = row[part];
+			const file = migration[part];
+			if (stored.hash === file.hash) continue;
+			diff.changed.push({
+				file: migration.name + '.' + part + '.sql',
+				databaseHash: stored.hash,
+				fileHash: file.hash,
+				lineEndingsOnly: stored.sql.replace(/\r\n/g, '\n') === file.sql.replace(/\r\n/g, '\n'),
+			});
+		}
+	}
+	diff.onlyInDatabase = [...rows.keys()];
+	if (!diff.onlyInDatabase.length && !diff.onlyInOrder.length && !diff.changed.length) return;
+
+	const lines = ['Legacy rows must match the full order or exactly the migrations before @baseline, including both SQL hashes. See MIGRATION.md'];
+	for (const name of diff.onlyInDatabase) lines.push('  Only in database  ' + JSON.stringify(name));
+	for (const name of diff.onlyInOrder) lines.push('  Only in order     ' + JSON.stringify(name));
+	for (const change of diff.changed) {
+		const { file, databaseHash, fileHash, lineEndingsOnly } = change;
+		lines.push(`  Changed SQL       ${JSON.stringify(file)}  db=${databaseHash.slice(0, 12)} file=${fileHash.slice(0, 12)}` +
+			(lineEndingsOnly ? ' (CRLF/LF only)' : ''));
+	}
+	throw new LegacyMismatchError(lines.join('\n'), diff);
+}
+
+function addMigration(migration: Migration, position: number, reason: string): PlanItem {
+	return { name: migration.name, action: Action.Add, position, reason, checksum: hash(JSON.stringify(entry(migration))) };
+}
+
 export function plan(history: History, project: Project, allowDowngrade = false): PlanItem[] {
 	const actions: PlanItem[] = [];
 	if (history.legacy) {
-		// v1 used transaction timestamps, so exec_date is not a reliable ordering key.
-		const rows = new Map(history.migrations.map(m => [m.name, m]));
-		if (rows.size && (project.snapshot || rows.size !== project.migrations.length ||
-			project.migrations.some(m => !rows.has(m.name) || !same(rows.get(m.name)!, m)))) {
-			throw new Error('LEGACY_MISMATCH: first run v4 with the exact deployed order and SQL. See MIGRATION.md');
-		}
+		checkLegacy(history.migrations, project);
 		actions.push({ name: 'schema_versions', action: Action.Upgrade, reason: 'assign positions and types from deployed order',
 			checksum: hash(JSON.stringify([project.stable, project.migrations.map(entry)])) });
-		if (rows.size) return actions;
+		if (history.migrations.length) {
+			for (let i = history.migrations.length; i < project.migrations.length; i++) {
+				actions.push(addMigration(project.migrations[i], i + 1, 'new feature'));
+			}
+			return actions;
+		}
 	}
 
 	const base = history.snapshot?.entries ?? [];
@@ -104,7 +170,9 @@ export function plan(history: History, project: Project, allowDowngrade = false)
 			other.doHash !== old.doHash ? 'do SQL changed' : 'order or earlier migration changed';
 		const item: PlanItem = { name: old.name, action: Action.Remove, position, reason, checksum: old.undoHash };
 		if (stable && !allowDowngrade) item.blocked = 'BASELINE_DOWNGRADE: use --allow-downgrade or MIGRATOR_ALLOW_DOWNGRADE=true for an intentional rollback';
-		if (!old.undoSql.trim() || old.undoSql.includes('-- Undo for baseline snapshot.')) {
+		if (isNoOpUndo(old.undoSql)) {
+			item.blocked = 'UNSAFE_UNDO: this migration is irreversible (-- No-op)';
+		} else if (!old.undoSql.trim() || old.undoSql.includes('-- Undo for baseline snapshot.')) {
 			item.blocked = 'UNSAFE_UNDO: missing undo or destructive legacy snapshot';
 		}
 		actions.push(item);
@@ -113,7 +181,7 @@ export function plan(history: History, project: Project, allowDowngrade = false)
 		const name = wanted[i].name;
 		const position = floor + i + 1;
 		const reason = installed.has(name) ? 'reapply' : position <= target.length ? 'new stable migration' : 'new feature';
-		actions.push({ name, action: Action.Add, position, reason, checksum: hash(JSON.stringify(entry(wanted[i]))) });
+		actions.push(addMigration(wanted[i], position, reason));
 	}
 	return actions;
 }
